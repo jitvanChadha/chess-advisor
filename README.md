@@ -1,3 +1,5 @@
+![Chess Advisor Banner](banner.png)
+
 # ♟️ Chess Advisor
 
 A real-time Chrome extension that provides strategic move suggestions for both White and Black while you play on Chess.com. Powered by the world-class **Stockfish** engine via a high-performance Python backend.
