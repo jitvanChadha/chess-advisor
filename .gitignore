@@ -1,0 +1,12 @@
+# Python
+backend/venv/
+backend/__pycache__/
+*.pyc
+*.pyo
+
+# Stockfish binary (too large for git)
+stockfish/
+
+# OS files
+.DS_Store
+Thumbs.db

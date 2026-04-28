@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      width: 250px;
+      padding: 20px;
+      margin: 0;
+      background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+      color: #e0e0e0;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 15px;
+    }
+    h2 {
+      font-size: 18px;
+      margin: 0;
+      color: #22c55e;
+      text-shadow: 0 0 10px rgba(34, 197, 94, 0.3);
+    }
+    p {
+      font-size: 13px;
+      color: #94a3b8;
+      margin: 0 0 20px;
+      line-height: 1.6;
+    }
+    .status-card {
+      background: rgba(15, 52, 96, 0.5);
+      border: 1px solid rgba(125, 211, 252, 0.2);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 15px;
+    }
+    .status-item {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      margin-bottom: 5px;
+    }
+    .status-label { color: #94a3b8; }
+    .status-value { color: #7dd3fc; font-weight: 500; }
+    
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 10px;
+      background: #22c55e;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+      text-align: center;
+      text-decoration: none;
+      font-size: 13px;
+    }
+    .btn:hover {
+      background: #16a34a;
+      transform: translateY(-1px);
+      box-shadow: 0 4px 12px rgba(34, 197, 94, 0.3);
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span style="font-size: 24px;">♟</span>
+    <h2>Chess Advisor</h2>
+  </div>
+  <p>Real-time best move suggestions. Make sure your Python backend is active.</p>
+  
+  <div class="status-card">
+    <div class="status-item">
+      <span class="status-label">Backend:</span>
+      <span class="status-value" id="backend-status">Checking...</span>
+    </div>
+    <div class="status-item">
+      <span class="status-label">Engine:</span>
+      <span class="status-value">Stockfish 16.1</span>
+    </div>
+  </div>
+
+  <button class="btn" id="check-btn">Check Connection</button>
+  <button class="btn btn-danger" id="terminate-btn" style="background: transparent; border: 1px solid #ef4444; color: #ef4444; margin-top: 10px;">Terminate Backend</button>
+
+  <script>
+    async function checkStatus() {
+      const statusEl = document.getElementById('backend-status');
+      try {
+        const resp = await fetch('http://localhost:8000/');
+        if (resp.ok) {
+          statusEl.innerText = 'Online';
+          statusEl.style.color = '#22c55e';
+        } else {
+          statusEl.innerText = 'Error';
+          statusEl.style.color = '#ef4444';
+        }
+      } catch (e) {
+        statusEl.innerText = 'Offline';
+        statusEl.style.color = '#ef4444';
+      }
+    }
+
+    async function terminateBackend() {
+      if (!confirm('Are you sure you want to shut down the Python backend? You will need to manually restart it from the terminal.')) return;
+      
+      try {
+        const resp = await fetch('http://localhost:8000/shutdown', { method: 'POST' });
+        const data = await resp.json();
+        alert(data.status);
+        checkStatus();
+      } catch (e) {
+        alert('Could not reach backend (it might already be offline).');
+      }
+    }
+
+    document.getElementById('check-btn').onclick = checkStatus;
+    document.getElementById('terminate-btn').onclick = terminateBackend;
+    // Initial check
+    checkStatus();
+  </script>
+</body>
+</html>

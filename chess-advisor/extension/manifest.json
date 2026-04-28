@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Chess Advisor",
+  "version": "1.0",
+  "description": "Shows the best move while you play on Chess.com",
+  "permissions": ["scripting", "activeTab"],
+  "host_permissions": [
+    "*://*.chess.com/*",
+    "http://localhost/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.chess.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Chess Advisor"
+  }
+}

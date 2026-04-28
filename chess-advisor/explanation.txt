@@ -1,0 +1,652 @@
+================================================================================
+                        CHESS ADVISOR — FULL PROJECT EXPLANATION
+================================================================================
+
+Chess Advisor is a Chrome extension + Python backend system that provides
+real-time best-move suggestions while you play chess on Chess.com. It reads
+the board directly from the webpage DOM, sends the position to a local
+Stockfish engine, and displays recommended moves with a visual arrow overlay.
+
+
+================================================================================
+ 1. PROJECT STRUCTURE
+================================================================================
+
+chess-advisor/
+├── extension/                 # Chrome Extension (runs in the browser)
+│   ├── manifest.json          # Extension config, permissions, entry points
+│   ├── content.js             # Injected into Chess.com pages (core logic)
+│   ├── background.js          # Service worker (API proxy)
+│   └── popup.html             # Extension popup (status + controls)
+│
+├── backend/                   # Python server (runs locally on your machine)
+│   ├── main.py                # FastAPI app with Stockfish integration
+│   ├── requirements.txt       # Python package dependencies
+│   └── venv/                  # Virtual environment (not committed to git)
+│
+├── banner.png                 # GitHub README banner image
+├── README.md                  # GitHub documentation
+├── .gitignore                 # Files excluded from version control
+└── explanation.txt            # This file
+
+The Stockfish binary lives one level above chess-advisor/ in a separate
+"stockfish/" folder.
+
+
+================================================================================
+ 2. HOW THE SYSTEM WORKS (END-TO-END FLOW)
+================================================================================
+
+Step 1: When you open any Chess.com page, Chrome injects content.js into it.
+
+Step 2: content.js looks for the chess board element in the page DOM.
+        If the board isn't there yet (you haven't started a game), it sets up
+        a MutationObserver on document.body and waits. This is why the
+        extension works even when enabled mid-game.
+
+Step 3: Once the board is found, content.js reads every piece element.
+        Chess.com renders pieces as <div> elements with classes like:
+            <div class="piece wp square-15">
+        "wp" = White Pawn, "square-15" = file 1, rank 5.
+
+Step 4: The 8x8 grid of pieces is converted to FEN notation.
+        Example: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+
+Step 5: The FEN string is sent via chrome.runtime.sendMessage() to
+        background.js (the service worker).
+
+Step 6: background.js makes an HTTP POST request to http://localhost:8000/analyze
+        with the FEN in the request body. It retries up to 2 times on failure.
+
+Step 7: main.py (the FastAPI backend) receives the FEN, feeds it to
+        Stockfish, and gets the best move for the current side. It then
+        flips the turn and gets the best move for the other side too.
+
+Step 8: The response flows back: main.py -> background.js -> content.js.
+        Response looks like: { "white_best": "e2e4", "black_best": "d7d5" }
+
+Step 9: content.js updates the floating glassmorphism panel with both moves
+        and draws a green arrow on the board showing the current side's
+        best move.
+
+
+================================================================================
+ 3. MANIFEST.JSON — EXTENSION CONFIGURATION
+================================================================================
+
+File: extension/manifest.json
+Purpose: Tells Chrome everything about the extension.
+
+{
+  "manifest_version": 3,
+  ...
+}
+
+--- manifest_version: 3 ---
+Uses Chrome's latest extension format (Manifest V3). This is required for
+all new extensions. V3 replaced background pages with service workers and
+introduced stricter security.
+
+--- permissions: ["scripting", "activeTab"] ---
+"scripting"  — Allows programmatic injection of scripts into web pages.
+"activeTab"  — Grants temporary access to the currently active tab when the
+               user interacts with the extension.
+
+--- host_permissions ---
+"*://*.chess.com/*"   — Allows the extension to run on all Chess.com pages.
+"http://localhost/*"   — Allows requests to the local Python backend.
+
+--- content_scripts ---
+"matches": ["*://*.chess.com/*"]  — Only inject into Chess.com pages.
+"js": ["content.js"]              — The script to inject.
+"run_at": "document_idle"         — Inject after the page finishes loading.
+                                    The script itself handles the case where
+                                    the board hasn't appeared yet.
+
+--- background ---
+"service_worker": "background.js" — Registers background.js as a Manifest V3
+                                    service worker. This runs independently
+                                    of any tab.
+
+--- action ---
+"default_popup": "popup.html"     — Shows popup.html when icon is clicked.
+"default_title": "Chess Advisor"  — Tooltip on hover.
+
+
+================================================================================
+ 4. CONTENT.JS — THE CORE EXTENSION LOGIC
+================================================================================
+
+File: extension/content.js
+Purpose: Injected into Chess.com. Reads the board, sends positions for
+         analysis, and renders the UI overlay.
+
+This is the largest and most important file. Here's every section explained:
+
+--- SECTION: Configuration ---
+
+    const API_URL     = 'http://localhost:8000/analyze';
+    const POLL_MS     = 2000;
+    const DEBOUNCE_MS = 400;
+    const RETRY_MS    = 3000;
+
+API_URL     — Where the backend is running.
+POLL_MS     — Every 2 seconds, re-check the board as a safety net.
+DEBOUNCE_MS — After a piece moves, wait 400ms for animations to settle
+              before analysing (prevents redundant calls during drag).
+RETRY_MS    — If no board is found, retry every 3 seconds.
+
+--- SECTION: State Variables ---
+
+    let lastFen       = '';      // Last analysed position (skip if unchanged)
+    let overlayCanvas = null;    // Canvas for drawing arrows
+    let statusBox     = null;    // The floating UI panel
+    let boardObserver = null;    // MutationObserver watching the board
+    let debounceTimer = null;    // Timer for debouncing mutations
+    let pollTimer     = null;    // Interval ID for fallback polling
+    let boardSearchTimer = null; // Interval ID for board search
+
+--- SECTION: Piece Map ---
+
+    const PIECE_MAP = {
+      wp: 'P', wr: 'R', wn: 'N', wb: 'B', wq: 'Q', wk: 'K',
+      bp: 'p', br: 'r', bn: 'n', bb: 'b', bq: 'q', bk: 'k',
+    };
+
+Chess.com uses two-letter class names for pieces. This map converts them
+to standard FEN characters (uppercase = White, lowercase = Black).
+
+--- SECTION: UI (ensureStatusBox, updateStatus, updateMoves) ---
+
+ensureStatusBox():
+    Creates the floating glassmorphism panel in the top-right corner of the
+    page. Uses:
+    - rgba background with backdrop-filter blur for the glass effect
+    - Fixed positioning with z-index 2147483647 (max) to stay on top
+    - pointer-events: none so it doesn't block clicking on the page
+    - An SVG icon, a pulsing status dot, and a moves container
+
+    If the panel already exists and is still in the DOM, it returns the
+    existing one (singleton pattern for DOM elements).
+
+updateStatus(msg, color):
+    Updates the small status text ("Thinking...", "Analysing", etc.) and
+    the color of the pulsing dot. When the message contains "Thinking",
+    it enables a CSS pulse animation.
+
+updateMoves(whiteMove, blackMove, turn):
+    Renders two cards inside the panel — one for White's best move, one
+    for Black's. The active side's card gets a green highlight border and
+    green text. Moves are displayed in monospace font (JetBrains Mono).
+
+--- SECTION: Board Reading ---
+
+findBoard():
+    Searches the DOM for the chess board element using multiple selectors:
+    'wc-chess-board, chess-board, .board, #board-single, #board-puzzles'
+    This covers standard games, puzzles, and different Chess.com layouts.
+
+getPlayerColor():
+    Determines if the local player is White or Black by checking if the
+    board has a "flipped" CSS class. When playing Black, Chess.com flips
+    the board so Black is at the bottom.
+
+getTurn():
+    Figures out whose turn it is using a priority chain:
+
+    Priority 1 — Clock indicators:
+        Chess.com adds "clock-playerTurn" or "clock-active" classes to the
+        active player's clock. This is the most reliable method for live
+        games with time controls.
+
+    Priority 2 — Move-list parity:
+        Counts the number of move elements in the move list. Even count
+        means White to move, odd means Black. Works in all game modes
+        including analysis and puzzles.
+
+    Priority 3 — Board orientation:
+        Falls back to assuming the bottom player's turn. Least reliable
+        but always available.
+
+parsePiecePosition(el):
+    Extracts a piece's file (column 0-7) and rank (row 0-7) from its
+    CSS classes or inline styles. Three strategies in order:
+
+    Strategy 1 — square-XY class:
+        Chess.com's primary method. Class "square-15" means file=0, rank=4.
+        The first digit is the file (1-8), second is the rank (1-8).
+        We subtract 1 to get 0-indexed values.
+
+    Strategy 2 — CSS transform:
+        Some Chess.com versions use translate(X%, Y%) for positioning.
+        Each square is 100% of the square size, so translate(200%, 300%)
+        means file=2, rank=7-3=4.
+
+    Strategy 3 — CSS top/left:
+        Older layout. Each square is 12.5% of the board (100%/8).
+        left:25% means file=2, top:50% means rank=7-4=3.
+
+readBoard():
+    The main board-reading function. Queries all elements with class "piece",
+    iterates through them, identifies their type (via PIECE_MAP) and position
+    (via parsePiecePosition), and populates an 8x8 grid array.
+
+    Returns null if no pieces are found (no board on the page).
+
+--- SECTION: FEN Conversion ---
+
+boardToFen(grid, activeColor):
+    Converts the 8x8 grid into FEN (Forsyth-Edwards Notation) string.
+
+    FEN encodes the board rank by rank, from rank 8 (top) to rank 1 (bottom).
+    Empty squares are counted and written as numbers. Pieces use standard
+    letters: K=King, Q=Queen, R=Rook, B=Bishop, N=Knight, P=Pawn.
+    Uppercase = White, lowercase = Black.
+
+    Example output: "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1"
+
+    The castling rights are set to "KQkq" (all allowed) as a default because
+    we cannot determine actual castling rights from the DOM. The en passant
+    square and move counters are also set to defaults.
+
+--- SECTION: Arrow Overlay ---
+
+ensureOverlay():
+    Creates a full-screen transparent <canvas> element overlaid on the page.
+    pointer-events: none ensures it doesn't block mouse clicks.
+
+squareToXY(square, rect, flipped):
+    Converts algebraic notation (e.g., "e2") to pixel coordinates on screen.
+    "square" is like "e4" — e=file 4 (0-indexed), 4=rank 3 (0-indexed).
+    Accounts for board flipping when playing as Black.
+
+drawArrow(fromSq, toSq):
+    Draws a green arrow from one square to another on the overlay canvas.
+
+    The arrow has two parts:
+    1. Shaft — a thick line from the start square to near the end square
+    2. Head — a triangular arrowhead at the destination square
+
+    Math used:
+    - atan2() calculates the angle between the two points
+    - The shaft is shortened by 60% of the head length so the head
+      doesn't overlap the shaft
+    - The head is drawn as a triangle using cosine/sine at ±30° from
+      the main angle
+
+    Visual properties:
+    - Color: #22c55e (green)
+    - Opacity: 82%
+    - Line cap: round
+    - Head size: 35% of square size
+    - Line width: 13% of square size
+
+clearOverlay():
+    Clears all drawings from the canvas.
+
+--- SECTION: Analysis Loop ---
+
+analyze():
+    The main analysis function, called on every board change:
+
+    1. Calls readBoard() — if no board, shows "Searching for Board..."
+    2. Calls getTurn() to determine whose move it is
+    3. Calls boardToFen() to convert the grid to FEN
+    4. Compares with lastFen — skips if the position hasn't changed
+    5. Sends the FEN to background.js via chrome.runtime.sendMessage()
+    6. On response:
+       - Updates the floating panel with both sides' best moves
+       - Draws an arrow for the current side's recommended move
+       - Updates status to "Analysing"
+    7. On error:
+       - Shows "Backend Error" or "Extension Error"
+       - Clears the arrow overlay
+
+--- SECTION: Board Detection & Observers ---
+
+This is the most important section for mid-game activation.
+
+attachBoardObserver():
+    Creates a MutationObserver that watches the board element for changes:
+    - childList: true  — detects pieces being added/removed
+    - subtree: true    — watches all nested elements
+    - attributes: true — detects class/style changes (piece movement)
+    - attributeFilter: ['class', 'style'] — only care about these attributes
+
+    When any mutation is detected, it debounces for 400ms (to let
+    animations finish) then calls analyze().
+
+waitForBoard():
+    The entry point. Handles two cases:
+
+    Case 1 — Board exists:
+        Immediately attaches the board observer, runs analysis, and starts
+        the fallback polling loop.
+
+    Case 2 — Board doesn't exist yet (mid-game activation):
+        Sets up TWO detection mechanisms:
+
+        a) Body MutationObserver — watches document.body for any DOM changes.
+           When it sees the board element appear, it disconnects and starts
+           analysis. This is the fast path.
+
+        b) Fallback interval — checks every 3 seconds. Catches cases where
+           the MutationObserver might miss something.
+
+startPolling():
+    Starts a setInterval that runs analyze() every 2 seconds. Also checks
+    if the board has disappeared (e.g., user navigated away from the game).
+    If the board is gone, it stops polling, clears the overlay, and calls
+    waitForBoard() again to wait for the next game.
+
+--- SECTION: Boot ---
+
+    ensureStatusBox();    // Show the UI panel immediately
+    waitForBoard();       // Start looking for the chess board
+
+This runs as soon as the script is injected. The UI shows "Waiting for board..."
+until a game is detected.
+
+
+================================================================================
+ 5. BACKGROUND.JS — SERVICE WORKER (API PROXY)
+================================================================================
+
+File: extension/background.js
+Purpose: Proxies HTTP requests from content.js to the Python backend.
+
+Why is this needed?
+    Content scripts run in the context of a web page (chess.com), but Chrome's
+    security model restricts cross-origin requests from content scripts.
+    The service worker runs in the extension's own context and can make
+    requests to localhost freely.
+
+--- fetchWithRetry(url, options, retries) ---
+
+    Wraps the fetch() call with retry logic:
+    - Makes up to 3 attempts (1 initial + 2 retries)
+    - Waits 500ms between retries
+    - Only throws if ALL attempts fail
+
+    This prevents transient network hiccups (e.g., the backend briefly
+    restarting) from showing as hard errors to the user.
+
+--- Message Listener ---
+
+    chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+      if (request.action === 'analyze') {
+        fetchWithRetry(...)
+          .then(data => sendResponse(data))
+          .catch(err => sendResponse({ error: err.message }));
+        return true;
+      }
+    });
+
+    "return true" is critical here. It tells Chrome to keep the message
+    channel open for an asynchronous response. Without it, sendResponse
+    would be invalidated before the fetch completes.
+
+
+================================================================================
+ 6. POPUP.HTML — EXTENSION POPUP
+================================================================================
+
+File: extension/popup.html
+Purpose: The UI that appears when you click the extension icon in the toolbar.
+
+--- Design ---
+
+    - Dark gradient background (#1a1a2e to #16213e)
+    - Status card with glassmorphism effect
+    - Green accent color (#22c55e) matching the main UI
+    - 250px wide, compact layout
+
+--- Components ---
+
+    Header:
+        Chess pawn emoji + "Chess Advisor" title in green with text shadow.
+
+    Description:
+        "Real-time best move suggestions. Make sure your Python backend
+        is active."
+
+    Status Card:
+        Two rows:
+        - Backend: Shows "Online" (green), "Error" (red), or "Offline" (red)
+        - Engine: Shows "Stockfish 16.1" (static)
+
+    Check Connection Button:
+        Green button. Sends GET request to http://localhost:8000/ and updates
+        the backend status based on the response.
+
+    Terminate Backend Button:
+        Red outlined button. Shows a confirmation dialog, then sends
+        POST to http://localhost:8000/shutdown. This gracefully stops
+        the Python process.
+
+--- JavaScript ---
+
+    checkStatus():
+        Fetches the health endpoint. If the response is OK, shows "Online"
+        in green. If the request fails entirely (server not running), shows
+        "Offline" in red. If the server responds with an error code, shows
+        "Error" in red.
+
+        Called automatically when the popup opens (line: checkStatus();)
+        and manually when "Check Connection" is clicked.
+
+    terminateBackend():
+        First shows a confirmation dialog (to prevent accidental shutdowns).
+        Then POSTs to /shutdown. The backend responds with a success message
+        before terminating itself. After the response, it calls checkStatus()
+        to update the display to "Offline".
+
+
+================================================================================
+ 7. MAIN.PY — PYTHON BACKEND
+================================================================================
+
+File: backend/main.py
+Purpose: FastAPI server that interfaces with the Stockfish chess engine.
+
+--- SECTION: Imports & Logging ---
+
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from pydantic import BaseModel
+    from stockfish import Stockfish
+
+    Logging is configured with timestamps and severity levels:
+        "23:43:17  INFO      Stockfish initialised  (depth=12, threads=2)"
+
+--- SECTION: FastAPI App ---
+
+    app = FastAPI(title="Chess Advisor", version="1.1")
+
+    CORS middleware is added to allow requests from any origin (*).
+    This is necessary because the Chrome extension's background script
+    makes requests from a chrome-extension:// origin.
+
+--- SECTION: Stockfish Configuration ---
+
+    STOCKFISH_PATH = r"C:\...\stockfish-windows-x86-64-avx2.exe"
+
+    SF_PARAMS = {
+        "Threads": 2,              # Use 2 CPU threads for analysis
+        "Minimum Thinking Time": 20,  # At least 20ms per move
+        "Hash": 64,                # 64MB hash table
+    }
+    SF_DEPTH = 12                  # Analyse 12 moves deep
+
+    Depth 12 is a sweet spot — fast enough for real-time suggestions
+    (responds in <1 second) but strong enough to find tactical moves.
+    Threads are limited to 2 to prevent CPU spikes that could freeze
+    the user's computer.
+
+--- SECTION: Stockfish Lifecycle ---
+
+    _sf_lock = threading.Lock()
+    _sf_instance = None
+
+    The Stockfish engine runs as a subprocess. Since it's not thread-safe,
+    all access is wrapped in a threading.Lock().
+
+    get_stockfish():
+        Returns the singleton Stockfish instance. If it's None (first call
+        or after a crash), creates a new one.
+
+    _create_stockfish():
+        Instantiates a new Stockfish process with the configured path,
+        depth, and parameters.
+
+    _restart_stockfish():
+        Called when Stockfish crashes. Deletes the old instance (which
+        kills the subprocess) and sets it to None. The next call to
+        get_stockfish() will create a fresh one.
+
+        This auto-recovery means the backend never stays in a broken state.
+        If Stockfish crashes, the current request returns an error, but the
+        very next request will work with a new engine.
+
+--- SECTION: Request Model ---
+
+    class AnalyzeRequest(BaseModel):
+        fen: str
+
+    Pydantic model for input validation. FastAPI automatically rejects
+    requests without a "fen" field or with non-string values.
+
+--- SECTION: Helpers ---
+
+    _flip_turn(fen):
+        Takes a FEN string and toggles the active color.
+        "... w KQkq ..." becomes "... b KQkq ..."
+
+        This is used to calculate the OTHER side's best move. For example,
+        if it's White's turn, we first get White's best move, then flip the
+        turn to get what Black should play.
+
+    _safe_best_move(sf, fen):
+        A wrapper that validates the FEN before sending it to Stockfish.
+        This is critical because flipping the turn can create positions
+        where a king is in check from the "wrong" side, which would crash
+        Stockfish. If the FEN is invalid, it returns None instead of
+        crashing.
+
+--- SECTION: Routes ---
+
+    GET /
+        Health check. Returns:
+        { "status": "running", "engine": "Stockfish", "depth": 12 }
+
+        Used by the popup to check if the backend is online.
+
+    POST /analyze
+        The main endpoint. Accepts a FEN string and returns best moves.
+
+        Flow:
+        1. Acquire the thread lock (prevents concurrent Stockfish access)
+        2. Get or create the Stockfish instance
+        3. Validate the incoming FEN
+        4. Read the current turn from the FEN string
+        5. Get the best move for the current side (_safe_best_move)
+        6. Flip the turn and get the best move for the other side
+        7. Map results to white_best and black_best
+        8. Return the response
+
+        If Stockfish crashes during any of this, the except block:
+        - Calls _restart_stockfish() to reset the engine
+        - Returns an error message to the client
+        - The next request will work normally with a fresh engine
+
+        Response: { "white_best": "e2e4", "black_best": "d7d5", "current_turn": "w" }
+
+    POST /shutdown
+        Gracefully terminates the server process.
+
+        It spawns a daemon thread that waits 500ms (so the HTTP response
+        can be sent back to the client), then sends SIGINT to its own
+        process, triggering uvicorn's graceful shutdown.
+
+
+================================================================================
+ 8. REQUIREMENTS.TXT — PYTHON DEPENDENCIES
+================================================================================
+
+File: backend/requirements.txt
+
+    fastapi      — The web framework for building the REST API
+    uvicorn      — ASGI server that runs the FastAPI app
+    stockfish    — Python wrapper for the Stockfish chess engine
+    pydantic     — Data validation (used by FastAPI for request models)
+
+
+================================================================================
+ 9. KEY DESIGN DECISIONS
+================================================================================
+
+Why a local backend instead of running Stockfish in the browser?
+    Stockfish compiled to WebAssembly exists, but running it in a content
+    script would be blocked by Chess.com's Content Security Policy. A local
+    Python backend avoids all CSP issues and gives full control over the
+    engine configuration.
+
+Why MutationObserver instead of just polling?
+    Polling every 2 seconds means you could miss a move and show stale
+    suggestions. MutationObserver reacts to DOM changes within ~400ms
+    (after debounce), giving near-instant updates when a move is played.
+
+Why debounce mutations?
+    When a piece moves on Chess.com, multiple DOM mutations fire in rapid
+    succession (piece removed, piece added at new position, animation
+    classes applied/removed). Without debouncing, we'd send 5-10 redundant
+    analysis requests per move.
+
+Why does the background script exist?
+    Chrome Manifest V3 content scripts cannot make cross-origin fetch
+    requests. The background service worker has different permissions and
+    can freely access localhost.
+
+Why flip the turn to get the other side's move?
+    Stockfish only tells you the best move for the side whose turn it is.
+    To show suggestions for BOTH sides, we analyse the position twice:
+    once as-is and once with the turn flipped.
+
+Why validate FEN before sending to Stockfish?
+    Flipping the turn can create illegal positions (e.g., a king in check
+    by the side that supposedly just moved). Feeding these to Stockfish
+    can crash or hang the engine. The _safe_best_move wrapper prevents this.
+
+Why auto-restart on crash?
+    Stockfish runs as a subprocess. If it crashes (bad FEN, memory issue,
+    etc.), the Python wrapper loses its connection. Instead of requiring
+    a manual restart, the backend detects the crash, destroys the old
+    instance, and creates a new one on the next request.
+
+
+================================================================================
+ 10. SECURITY & LIMITATIONS
+================================================================================
+
+- This extension reads the Chess.com board DOM. It does NOT intercept network
+  traffic or modify game data. It is a read-only overlay.
+
+- All analysis happens locally on your machine. No data is sent to any
+  external server.
+
+- The FEN generated from the DOM uses default castling rights (KQkq) because
+  actual castling rights cannot be determined from the board state alone.
+  This means Stockfish might suggest castling even when it's not legal.
+  In practice, this rarely affects the best move suggestion.
+
+- The extension is designed for Chess.com only. Other chess sites use
+  different DOM structures and would require modifications to the board
+  reading logic.
+
+- Using this extension in rated games violates Chess.com's fair play policy.
+  It is intended for educational and training purposes only.
+
+
+================================================================================
+ END OF EXPLANATION
+================================================================================
