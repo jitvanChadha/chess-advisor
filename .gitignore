@@ -1,12 +1,13 @@
 # Python
-backend/venv/
-backend/__pycache__/
+chess-advisor/backend/venv/
+chess-advisor/backend/__pycache__/
 *.pyc
 *.pyo
 
-# Stockfish binary (too large for git)
+# Stockfish binary
 stockfish/
 
 # OS files
 .DS_Store
 Thumbs.db
+
